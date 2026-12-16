@@ -2,11 +2,12 @@ import {
 	App,
 	Notice,
 	PluginSettingTab,
+	SecretComponent,
 	Setting,
 	requestUrl,
 } from 'obsidian';
 import type { SettingDefinitionItem, SettingGroupItem } from 'obsidian';
-import TimeBlockPlugin from './main';
+import type TimeBlockPlugin from './main';
 import {
 	buildAuthUrl,
 	CALENDAR_SCOPES,
@@ -97,10 +98,14 @@ export interface TimeBlockSettings {
 	 */
 	customTaskQuery: string;
 
-	// ── Two-way sync (Google Calendar API) ──────────────────────────────────
+	// ── Two-way sync ────────────────────────────────────────────────────────
 
-	/** When true, two-way sync with the Google Calendar API is active. */
 	enableTwoWaySync: boolean;
+	syncProvider: 'google' | 'caldav';
+	calDavUrl: string;
+	calDavUsername: string;
+	/** ID of the app password in Obsidian's secret storage. */
+	calDavSecretId: string;
 
 	/** Google Cloud Console OAuth 2.0 client ID (provided by the user). */
 	oauthClientId: string;
@@ -156,6 +161,10 @@ export const DEFAULT_SETTINGS: TimeBlockSettings = {
 	backlogMode: 'all',
 	customTaskQuery: '',
 	enableTwoWaySync: false,
+	syncProvider: 'google',
+	calDavUrl: '',
+	calDavUsername: '',
+	calDavSecretId: '',
 	oauthClientId: '',
 	oauthClientSecret: '',
 	oauthSetupProjectCreated: false,
@@ -209,6 +218,8 @@ export class TimeBlockSettingTab extends PluginSettingTab {
 
 	override getSettingDefinitions(): SettingDefinitionItem[] {
 		const { settings } = this.plugin;
+		const googleSync = () => settings.enableTwoWaySync && settings.syncProvider === 'google';
+		const calDavSync = () => settings.enableTwoWaySync && settings.syncProvider === 'caldav';
 
 		// ── Calendar feeds (dynamic) ─────────────────────────────────────────
 		const calendarFeedItems: SettingGroupItem[] = [];
@@ -446,7 +457,7 @@ export class TimeBlockSettingTab extends PluginSettingTab {
 						},
 					},
 					{
-						name: 'Google calendar event color',
+						name: 'Calendar event color',
 						desc: 'Color used for calendar event blocks.',
 						control: {
 							type: 'color',
@@ -469,13 +480,78 @@ export class TimeBlockSettingTab extends PluginSettingTab {
 				items: [
 					{
 						name: 'Enable two-way sync',
-						desc:
-							'Push scheduled blocks to Google Calendar and pull remote changes. ' +
-							'Requires a Google Cloud Console OAuth client ID.',
+						desc: 'Sync scheduled blocks with a connected calendar.',
 						control: {
 							type: 'toggle',
 							key: 'enableTwoWaySync',
 							defaultValue: DEFAULT_SETTINGS.enableTwoWaySync,
+						},
+					},
+					{
+						name: 'Sync provider',
+						visible: () => settings.enableTwoWaySync,
+						control: {
+							type: 'dropdown',
+							key: 'syncProvider',
+							options: { google: 'Google Calendar', caldav: 'CalDAV (Nextcloud)' },
+							defaultValue: DEFAULT_SETTINGS.syncProvider,
+						},
+					},
+					{
+						name: 'CalDAV calendar URL',
+						desc: 'Paste the HTTPS private link for one writable calendar from its menu in Nextcloud Calendar.',
+						visible: calDavSync,
+						render: (setting: Setting) => {
+							setting.addText(text => text
+								.setPlaceholder('https://cloud.example.com/remote.php/dav/calendars/user/calendar/')
+								.setValue(settings.calDavUrl)
+								.onChange(async value => {
+									settings.calDavUrl = value.trim();
+									await this.plugin.saveSettings();
+								}));
+						},
+					},
+					{
+						name: 'CalDAV username',
+						visible: calDavSync,
+						render: (setting: Setting) => {
+							setting.addText(text => text.setValue(settings.calDavUsername).onChange(async value => {
+								settings.calDavUsername = value.trim();
+								await this.plugin.saveSettings();
+							}));
+						},
+					},
+					{
+						name: 'CalDAV app password',
+						desc: 'Create an app password in Nextcloud under Personal settings → Security. Store or select it here.',
+						visible: calDavSync,
+						render: (setting: Setting) => {
+							new SecretComponent(this.app, setting.controlEl)
+								.setValue(settings.calDavSecretId)
+								.onChange(async value => {
+									settings.calDavSecretId = value;
+									await this.plugin.saveSettings();
+								});
+						},
+					},
+					{
+						name: 'Check CalDAV connection',
+						visible: calDavSync,
+						render: (setting: Setting) => {
+							setting.addButton(button => button.setButtonText('Check connection').onClick(async () => {
+								button.setDisabled(true);
+								try {
+									const start = new Date();
+									const end = new Date(start);
+									end.setDate(end.getDate() + 7);
+									await this.plugin.buildCalDavCalendar().list(start, end);
+									new Notice('Time blocks: connected to the calendar.');
+								} catch (error) {
+									new Notice(`Time blocks: ${String(error)}`);
+								} finally {
+									button.setDisabled(false);
+								}
+							}));
 						},
 					},
 					// ── OAuth setup wizard: 5 steps ───────────────────────────────
@@ -486,7 +562,7 @@ export class TimeBlockSettingTab extends PluginSettingTab {
 							'Open Google Cloud Console and create a new project (or pick an ' +
 							'existing one you want to use for this plugin).',
 						visible: () =>
-							settings.enableTwoWaySync &&
+							googleSync() &&
 							settings.oauthTokens === null &&
 							!settings.oauthSetupProjectCreated,
 						render: (setting: Setting) => {
@@ -517,7 +593,7 @@ export class TimeBlockSettingTab extends PluginSettingTab {
 							'With that project selected, enable the Google Calendar API ' +
 							'for it.',
 						visible: () =>
-							settings.enableTwoWaySync &&
+							googleSync() &&
 							settings.oauthTokens === null &&
 							settings.oauthSetupProjectCreated &&
 							!settings.oauthSetupApiEnabled,
@@ -572,7 +648,7 @@ export class TimeBlockSettingTab extends PluginSettingTab {
 							return fragment;
 						})(),
 						visible: () =>
-							settings.enableTwoWaySync &&
+							googleSync() &&
 							settings.oauthTokens === null &&
 							settings.oauthSetupApiEnabled &&
 							!settings.oauthSetupRedirectConfigured,
@@ -641,7 +717,7 @@ export class TimeBlockSettingTab extends PluginSettingTab {
 								});
 						},
 						visible: () =>
-							settings.enableTwoWaySync &&
+							googleSync() &&
 							settings.oauthTokens === null &&
 							settings.oauthSetupRedirectConfigured &&
 							(!settings.oauthClientId || !settings.oauthClientSecret),
@@ -655,7 +731,7 @@ export class TimeBlockSettingTab extends PluginSettingTab {
 							'Click "Authorize" to open the Google sign-in page in your browser ' +
 							'and grant calendar access.',
 						visible: () =>
-							settings.enableTwoWaySync &&
+							googleSync() &&
 							settings.oauthTokens === null &&
 							settings.oauthSetupProjectCreated &&
 							settings.oauthSetupApiEnabled &&
@@ -701,7 +777,7 @@ export class TimeBlockSettingTab extends PluginSettingTab {
 							'The full URL is required so the plugin can verify the state ' +
 							'parameter and protect against cross-site request forgery (CSRF).',
 						visible: () =>
-							settings.enableTwoWaySync &&
+							googleSync() &&
 							settings.oauthTokens === null &&
 							settings.oauthSetupProjectCreated &&
 							settings.oauthSetupApiEnabled &&
@@ -775,7 +851,7 @@ export class TimeBlockSettingTab extends PluginSettingTab {
 						name: 'Calendar account',
 						desc: 'Signed in to your calendar account.',
 						visible: () =>
-							settings.enableTwoWaySync && settings.oauthTokens !== null,
+							googleSync() && settings.oauthTokens !== null,
 						render: (setting: Setting) => {
 							setting.addButton((btn) =>
 								btn
@@ -796,7 +872,7 @@ export class TimeBlockSettingTab extends PluginSettingTab {
 							'Calendar to push scheduled blocks into. ' +
 							'Enter a calendar ID or use "primary" for your main calendar.',
 						visible: () =>
-							settings.enableTwoWaySync && settings.oauthTokens !== null,
+							googleSync() && settings.oauthTokens !== null,
 						render: (setting: Setting) => {
 							setting
 								.addText((text) =>
@@ -844,14 +920,13 @@ export class TimeBlockSettingTab extends PluginSettingTab {
 					},
 					{
 						name: 'Conflict resolution',
-						desc: 'How to handle events edited in both Obsidian and the calendar.',
-						visible: () =>
-							settings.enableTwoWaySync && settings.oauthTokens !== null,
+						desc: 'How to handle events changed in both Obsidian and the calendar.',
+						visible: () => calDavSync() || (googleSync() && settings.oauthTokens !== null),
 						control: {
 							type: 'dropdown',
 							key: 'conflictStrategy',
 							options: {
-								ask: 'Ask each time',
+								ask: 'Skip conflicting events',
 								'local-wins': 'Local wins',
 								'remote-wins': 'Remote wins',
 							},
@@ -864,7 +939,7 @@ export class TimeBlockSettingTab extends PluginSettingTab {
 							'Comma-separated list of calendar IDs the plugin is allowed to write to. ' +
 							'Leave empty to only write to the target calendar above.',
 						visible: () =>
-							settings.enableTwoWaySync && settings.oauthTokens !== null,
+							googleSync() && settings.oauthTokens !== null,
 						render: (setting: Setting) => {
 							setting.addText((text) =>
 								text

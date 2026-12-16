@@ -406,7 +406,7 @@ export class DayView extends ItemView {
 		const weekStartKey = formatDate(getWeekStartForDay(this.selectedDay));
 
 		// Scheduled task / manual blocks for this day
-		for (const block of this.plugin.blocks) {
+		for (const block of this.plugin.getVisibleBlocks()) {
 			if (block.weekStart !== weekStartKey) continue;
 			if (block.dayIndex !== dayIndex) continue;
 			this.renderBlock(block, workdayStart, workdayEnd);

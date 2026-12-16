@@ -110,7 +110,7 @@ export async function runSync(
 
 	// Blocks for this week (only task and manual blocks — we don't push gcal blocks back)
 	const weekBlocks = blocks.filter(
-		(b) => b.weekStart === weekStart && b.source !== 'gcal'
+		(b) => b.weekStart === weekStart && b.source !== 'gcal' && b.source !== 'caldav'
 	);
 	const weekBlockIds = new Set(weekBlocks.map((b) => b.id));
 

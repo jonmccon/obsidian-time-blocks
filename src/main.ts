@@ -9,6 +9,9 @@ import type { EventMapping } from './gcal/types';
 import type { OAuthTokens } from './gcal/types';
 import type { CalendarApiCallbacks } from './gcal/calendarApi';
 import { runSync } from './gcal/syncEngine';
+import { CalDavCalendar, calendarKey, calendarUrl } from './caldav/calendarApi';
+import { syncCalDav } from './caldav/syncEngine';
+import type { CalDavMapping } from './caldav/syncEngine';
 import { ScheduledBlock } from './types';
 import { TIME_BLOCK_VIEW_TYPE, TimeBlockView } from './views/TimeBlockView';
 import { DAY_VIEW_TYPE, DayView } from './views/DayView';
@@ -20,6 +23,7 @@ interface PersistedData {
 	blocks: ScheduledBlock[];
 	/** Mappings between local blocks and Google Calendar events. */
 	eventMappings?: EventMapping[];
+	calDavMappings?: CalDavMapping[];
 }
 
 export default class TimeBlockPlugin extends Plugin {
@@ -27,8 +31,10 @@ export default class TimeBlockPlugin extends Plugin {
 	blocks: ScheduledBlock[] = [];
 	/** Persisted mappings linking blocks ↔ Google Calendar events. */
 	eventMappings: EventMapping[] = [];
+	private calDavMappings: CalDavMapping[] = [];
 	/** Guard to prevent concurrent sync operations. */
 	private syncing = false;
+	private pendingSave: Promise<void> = Promise.resolve();
 	/** Reference to the settings tab so the protocol handler can complete
 	 *  an in-progress PKCE flow started from that pane. */
 	private settingTab: TimeBlockSettingTab | null = null;
@@ -163,13 +169,42 @@ export default class TimeBlockPlugin extends Plugin {
 		};
 	}
 
+	buildCalDavCalendar(): CalDavCalendar {
+		const { calDavUrl, calDavUsername, calDavSecretId } = this.settings;
+		const password = calDavSecretId ? this.app.secretStorage.getSecret(calDavSecretId) : null;
+		return new CalDavCalendar(calendarUrl(calDavUrl), calDavUsername, password ?? '');
+	}
+
+	canSyncCalendar(): boolean {
+		const settings = this.settings;
+		if (!settings.enableTwoWaySync) return false;
+		if (settings.syncProvider === 'google') return !!settings.oauthTokens;
+		return !!(settings.calDavUrl && settings.calDavUsername && settings.calDavSecretId &&
+			this.app.secretStorage.getSecret(settings.calDavSecretId));
+	}
+
+	getVisibleBlocks(): ScheduledBlock[] {
+		const { syncProvider, calDavUrl, calDavUsername } = this.settings;
+		let key: string | undefined;
+		if (syncProvider === 'caldav' && calDavUrl) {
+			try {
+				key = calendarKey(calendarUrl(calDavUrl), calDavUsername);
+			} catch {
+				// The calendar URL may be incomplete while settings are edited.
+			}
+		}
+		const importedIds = new Set(this.calDavMappings
+			.filter(mapping => mapping.calendarKey === key).map(mapping => mapping.block.id));
+		return this.blocks.filter(block => block.source !== 'caldav' || importedIds.has(block.id));
+	}
+
 	/**
 	 * Runs a two-way sync for the given week.
 	 * Called from the view when the user triggers a sync.
 	 */
 	async syncWeek(weekStart: string): Promise<void> {
 		if (!this.settings.enableTwoWaySync) return;
-		if (!this.settings.oauthTokens) {
+		if (this.settings.syncProvider === 'google' && !this.settings.oauthTokens) {
 			new Notice('Time blocks: sign in to your calendar account first.');
 			return;
 		}
@@ -180,21 +215,35 @@ export default class TimeBlockPlugin extends Plugin {
 
 		this.syncing = true;
 		try {
-			const result = await runSync(
-				{
+			const store = {
+				conflictStrategy: this.settings.conflictStrategy,
+				getBlocks: () => this.blocks,
+				setBlocks: (blocks: ScheduledBlock[]) => { this.blocks = blocks; },
+			};
+			const isCalDav = this.settings.syncProvider === 'caldav';
+			const result = isCalDav
+				? await syncCalDav({
+					...store,
+					calendar: this.buildCalDavCalendar(),
+					eventColor: this.settings.gcalEventColor,
+					mappings: this.calDavMappings,
+				}, weekStart)
+				: await runSync({
+					...store,
 					api: this.buildApiCallbacks(),
 					targetCalendarId: this.settings.syncCalendarId,
-					conflictStrategy: this.settings.conflictStrategy,
-					getBlocks: () => this.blocks,
-					setBlocks: (blocks) => { this.blocks = blocks; },
 					getMappings: () => this.eventMappings,
 					saveMappings: async (mappings) => {
 						this.eventMappings = mappings;
-						await this.saveData(this.buildPayload());
+						await this.saveBlocks();
 					},
-				},
-				weekStart
-			);
+				}, weekStart);
+			if (isCalDav) {
+				await this.saveBlocks();
+				for (const leaf of this.app.workspace.getLeavesOfType(DAY_VIEW_TYPE)) {
+					if (leaf.view instanceof DayView) leaf.view.renderBlocks();
+				}
+			}
 
 			// Summarize
 			const parts: string[] = [];
@@ -212,8 +261,16 @@ export default class TimeBlockPlugin extends Plugin {
 			new Notice(`Time blocks: ${summary}`);
 
 			if (result.errors.length > 0) {
+				if (isCalDav) new Notice(`Time blocks: ${result.errors[0]}`);
 				console.error('[Time Blocks] Sync errors:', result.errors);
 			}
+			if (isCalDav && result.conflicts.length > 0) {
+				const titles = result.conflicts.filter(conflict => typeof conflict === 'string');
+				new Notice(`Time blocks skipped these conflicting events.\n${titles.slice(0, 3).join('\n')}`);
+				console.warn('[Time Blocks] CalDAV conflicts:', titles);
+			}
+		} catch (error) {
+			new Notice(`Time blocks: ${String(error)}`);
 		} finally {
 			this.syncing = false;
 		}
@@ -230,6 +287,7 @@ export default class TimeBlockPlugin extends Plugin {
 		this.settings = Object.assign({}, DEFAULT_SETTINGS, raw.settings ?? {});
 		this.blocks = raw.blocks ?? [];
 		this.eventMappings = raw.eventMappings ?? [];
+		this.calDavMappings = raw.calDavMappings ?? [];
 
 		if (!Array.isArray(this.settings.calendarFeeds)) {
 			this.settings.calendarFeeds = [];
@@ -249,12 +307,18 @@ export default class TimeBlockPlugin extends Plugin {
 
 	/** Saves only the settings portion (blocks are preserved). */
 	async saveSettings(): Promise<void> {
-		await this.saveData(this.buildPayload());
+		await this.saveState();
 	}
 
 	/** Saves only the blocks portion (settings are preserved). */
 	async saveBlocks(): Promise<void> {
-		await this.saveData(this.buildPayload());
+		await this.saveState();
+	}
+
+	private saveState(): Promise<void> {
+		const save = this.pendingSave.then(() => this.saveData(this.buildPayload()));
+		this.pendingSave = save.catch(() => {});
+		return save;
 	}
 
 	private buildPayload(): PersistedData {
@@ -263,6 +327,7 @@ export default class TimeBlockPlugin extends Plugin {
 			settings: this.settings,
 			blocks: this.blocks,
 			eventMappings: this.eventMappings,
+			calDavMappings: this.calDavMappings,
 		};
 	}
 }
