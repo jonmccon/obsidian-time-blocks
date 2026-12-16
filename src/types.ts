@@ -15,7 +15,7 @@ export interface ScheduledBlock {
 	/** Duration in minutes. */
 	duration: number;
 	color: string;
-	source: 'task' | 'gcal' | 'manual';
+	source: 'task' | 'gcal' | 'manual' | 'caldav';
 }
 
 /** Root data structure persisted to data.json. */

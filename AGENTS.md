@@ -23,11 +23,11 @@ calendar to a vault. The plugin:
   7-day, hourly time grid.
 - Persists the resulting *scheduled blocks* (+ plugin settings) to a single
   JSON file: `<vault>/.obsidian/plugins/time-blocks/data.json`.
-- Optionally syncs blocks to/from a connected Google Calendar (two-way, OAuth
-  2.0 PKCE).
+- Optionally syncs blocks with Google Calendar (OAuth 2.0 PKCE) or a CalDAV
+  calendar such as Nextcloud Calendar.
 
-**Entry point:** `src/main.ts` — minimal lifecycle shell.  
-**All feature logic** lives in `src/views/`, `src/utils/`, and `src/gcal/`.
+`src/main.ts` handles the plugin lifecycle, persistence, and sync provider selection.
+Feature logic lives in `src/views/`, `src/utils/`, `src/gcal/`, and `src/caldav/`.
 
 ---
 
@@ -43,8 +43,11 @@ calendar to a vault. The plugin:
 | `src/utils/icsParser.ts` | ICS/iCal feed parser |
 | `src/views/TimeBlockView.ts` | Weekly grid UI, drag-and-drop, block rendering, `scheduleTask`, `moveBlock`, `deleteBlock` |
 | `src/views/DayView.ts` | Single-day sidebar view (same data model, different layout) |
-| `src/gcal/syncEngine.ts` | Two-way sync orchestrator |
+| `src/gcal/syncEngine.ts` | Google Calendar two-way sync |
 | `src/gcal/calendarApi.ts` | Google Calendar API v3 client |
+| `src/caldav/syncEngine.ts` | Weekly CalDAV reconciliation and event mappings |
+| `src/caldav/calendarApi.ts` | CalDAV requests and conditional writes using ETags |
+| `src/caldav/event.ts` | iCalendar parsing, serialization, and block conversion |
 
 ---
 
@@ -63,10 +66,10 @@ interface ScheduledBlock {
   weekStart: string;    // ISO date of the Monday of the target week: "YYYY-MM-DD"
   dayIndex: number;     // 0 = Monday … 6 = Sunday
   startHour: number;    // 0–23 (local time)
-  startMinute: number;  // 0, 15, 30, or 45  (15-minute snap)
-  duration: number;     // minutes (minimum 15)
+  startMinute: number;  // 0–59 (drag-and-drop snaps to 15 minutes)
+  duration: number;     // minutes
   color: string;        // CSS hex, e.g. "#7B61FF"
-  source: 'task' | 'gcal' | 'manual';
+  source: 'task' | 'gcal' | 'manual' | 'caldav';
 }
 ```
 
@@ -98,13 +101,16 @@ Located at `<vault>/.obsidian/plugins/time-blocks/data.json`.
   "version": 1,
   "settings": { /* TimeBlockSettings — see src/settings.ts */ },
   "blocks": [ /* ScheduledBlock[] */ ],
-  "eventMappings": [ /* EventMapping[] — gcal sync metadata */ ]
+  "eventMappings": [ /* EventMapping[] — Google Calendar sync metadata */ ],
+  "calDavMappings": [ /* CalDavMapping[] — CalDAV sync metadata */ ]
 }
 ```
 
-Only `blocks` needs to be modified for scheduling tasks. Leave `settings` and
-`eventMappings` untouched unless you are explicitly working with Google Calendar
-sync.
+When scheduling tasks, modify only `blocks` and preserve the rest of the file.
+CalDAV mappings are scoped to the calendar URL and username. Each mapping
+holds the remote event URL, UID, last reconciled block, and ETag when available.
+Events imported from CalDAV use `source: 'caldav'` and appear in the weekly and
+day views for the configured calendar.
 
 ---
 
@@ -399,7 +405,7 @@ print(f"Scheduled {len(new_blocks)} tasks.")
 | `time-blocks:open` | Open the weekly time-block view |
 | `time-blocks:open-day-view` | Open the single-day sidebar view |
 | `time-blocks:refresh` | Re-scan vault tasks and re-render the current week |
-| `time-blocks:sync-calendar` | Trigger a two-way Google Calendar sync |
+| `time-blocks:sync-calendar` | Sync the displayed week with the selected calendar provider |
 
 Run any command programmatically:
 
@@ -419,11 +425,31 @@ Read from `data.json` → `settings`. Important fields:
 | `workdayEnd` | number | `18` | Last hour shown on the grid |
 | `defaultTaskDuration` | number | `30` | Default block duration (minutes) |
 | `taskBlockColor` | string | `"#7B61FF"` | Default color for task blocks |
-| `gcalEventColor` | string | `"#4285F4"` | Color for Google Calendar event blocks |
+| `gcalEventColor` | string | `"#4285F4"` | Color for imported calendar event blocks |
 | `tagColors` | `Record<string,string>` | `{}` | Per-tag color overrides |
 | `backlogMode` | `'all' \| 'custom'` | `'all'` | Which tasks appear in the backlog |
 | `customTaskQuery` | string | `""` | Multi-line Tasks-plugin query (custom mode) |
-| `enableTwoWaySync` | boolean | `false` | Whether Google Calendar two-way sync is on |
+| `enableTwoWaySync` | boolean | `false` | Enables two-way sync with the selected provider |
+| `syncProvider` | `'google' \| 'caldav'` | `'google'` | Calendar sync provider |
+| `calDavUrl` | string | `""` | HTTPS URL for one writable CalDAV calendar |
+| `calDavUsername` | string | `""` | CalDAV account username |
+| `calDavSecretId` | string | `""` | Obsidian secret storage ID for the app password |
+| `conflictStrategy` | `'ask' \| 'local-wins' \| 'remote-wins'` | `'ask'` | Skip conflicting events, prefer Obsidian, or prefer the remote calendar |
+
+### Nextcloud CalDAV setup
+
+1. In Nextcloud Calendar, copy the private link from the menu for a writable
+   calendar. Create an app password under **Personal settings → Security**.
+2. In **Settings → Time Blocks → Two-way sync**, enable sync and select
+   **CalDAV (Nextcloud)**. Enter the calendar URL and Nextcloud username, then
+   add or select the app password using Obsidian’s secret storage picker.
+3. Select **Check connection** to verify read access. Open the desired week
+   and select **⇄ sync** or run `time-blocks:sync-calendar`.
+
+CalDAV sync covers timed, non-recurring events. It creates and updates
+scheduled blocks in both directions and propagates linked deletions.
+`tests/caldav/sync.test.ts` exercises reconciliation with simulated CalDAV
+responses. The user also confirmed that the installed build worked in Obsidian.
 
 ---
 
@@ -432,20 +458,19 @@ Read from `data.json` → `settings`. Important fields:
 1. **Never delete blocks the user created.** Only add new blocks (or modify
    blocks your agent previously created, identifiable by the `id` prefix you
    chose).
-2. **Never modify `eventMappings`** unless you are explicitly implementing
-   Google Calendar sync logic.
+2. **Preserve `eventMappings` and `calDavMappings`** during vault task
+   scheduling. Modify sync mappings only when working on the corresponding sync logic.
 3. **Never modify `settings`** unless the user explicitly asked you to change a
    specific setting.
 4. **Preserve existing `data.json` keys.** Read the full file, mutate only the
    `blocks` array, and write the whole file back.
-5. **Validate before writing.** Ensure `weekStart` is a Monday, `dayIndex` is
-   0–6, `startMinute` is 0/15/30/45, and `duration` ≥ 15.
+5. **Validate new task blocks before writing.** Ensure `weekStart` is a Monday,
+   `dayIndex` is 0–6, `startMinute` is 0/15/30/45, and `duration` ≥ 15.
 6. **Idempotency.** Before scheduling a task, check whether it already has a
    block in the target week (`block.weekStart === targetWeek && block.taskId === taskId`).
    Do not create duplicates.
-7. **Vault scope.** Only read and write files inside the vault. Do not access
-   system files or network resources unless the user explicitly enabled Google
-   Calendar sync.
+7. **Vault scope.** During task scheduling, work within the vault. Run calendar
+   sync only when the user requests it. Sync can change the remote calendar.
 
 ---
 
@@ -456,7 +481,7 @@ Read from `data.json` → `settings`. Important fields:
 | New blocks don't appear | View not refreshed | Run `time-blocks:refresh` |
 | Block appears at wrong time | `startHour`/`startMinute` outside `workdayStart`–`workdayEnd` | Adjust to fall within the visible range |
 | Task not found in backlog | Task already has a block this week | Check `existing_task_ids`; the backlog hides already-scheduled tasks |
-| `data.json` not found | Plugin never opened in Obsidian | Open the plugin once so it creates the file, or seed it with `{"version":1,"settings":{},"blocks":[],"eventMappings":[]}` |
+| `data.json` not found | Plugin never opened in Obsidian | Open the plugin once so it creates the file, or seed it with `{"version":1,"settings":{},"blocks":[],"eventMappings":[],"calDavMappings":[]}` |
 | JSON parse error | Concurrent write | Read → mutate → write atomically; never interleave reads/writes |
 
 ---
@@ -558,11 +583,12 @@ npm run build
 
 ### Testing
 
-- Manual install for testing: copy `main.js`, `manifest.json`, `styles.css` (if any) to:
-  ```
-  <Vault>/.obsidian/plugins/<plugin-id>/
-  ```
-- Reload Obsidian and enable the plugin in **Settings → Community plugins**.
+1. Run `npm run build` in the repository.
+2. Copy `main.js`, `manifest.json`, and `styles.css` into
+   `<vault>/.obsidian/plugins/time-blocks/`. When updating an installation,
+   replace those three files and keep `data.json` to preserve settings, blocks,
+   and sync links.
+3. Restart Obsidian and enable **Time Blocks** under **Settings → Community plugins**.
 
 ### Commands & settings
 

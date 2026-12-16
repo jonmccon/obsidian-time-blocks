@@ -1,6 +1,6 @@
 # Time Blocks
 
-> **A drag-and-drop weekly planner for Obsidian.** Turn your vault tasks into a visual schedule — drag any task onto the calendar grid, resize it to set duration, and optionally push everything to Google Calendar with two-way sync.
+> **A drag-and-drop weekly planner for Obsidian.** Turn your vault tasks into a visual schedule and sync your time blocks with Google Calendar or Nextcloud Calendar.
 
 ![Weekly grid with tasks scheduled across the week](docs/assets/screenshots/01-weekly-grid.png)
 
@@ -12,7 +12,7 @@ Most task plugins show you *what* to do. Time Blocks shows you *when*.
 
 - **No YAML editing.** Drag-and-drop from your task backlog straight onto the calendar.
 - **Works with tasks you already have.** Reads the [Obsidian Tasks](https://obsidian-tasks-group.github.io/obsidian-tasks/) emoji format — no migration needed.
-- **True two-way Google Calendar sync** with conflict resolution — not just a read-only ICS overlay.
+- **Two-way calendar sync** with conflict resolution for Google Calendar and CalDAV (Nextcloud).
 - **Day view** in the right sidebar for focused single-day planning.
 - **AI-agent friendly.** An [`AGENTS.md`](AGENTS.md) guide lets AI tools read your backlog and schedule blocks directly via `data.json`.
 
@@ -137,12 +137,13 @@ npm run build
 | **Show completed tasks** | *(All tasks)* Include done tasks in backlog | Off |
 | **Custom query** | *(Custom query mode)* Multi-line filter, one rule per line | *(empty)* |
 | **Task block color** | Background color for scheduled task blocks | `#7B61FF` |
-| **Calendar event color** | Background color for ICS/GCal event blocks | `#4285F4` |
+| **Calendar event color** | Background color for imported calendar events | `#4285F4` |
 | **Calendar feeds** | ICS feed URLs (read-only overlay, HTTPS only) | *(none)* |
-| **Enable two-way sync** | Push/pull to Google Calendar via OAuth | Off |
+| **Enable two-way sync** | Sync the selected calendar with your time blocks | Off |
+| **Sync provider** | Google Calendar or CalDAV (Nextcloud) | Google Calendar |
 | **Calendar API client ID** | Your GCP OAuth 2.0 client ID | *(empty)* |
 | **Target calendar** | Calendar ID to push blocks into | `primary` |
-| **Conflict resolution** | *Ask / Local wins / Remote wins* | Ask each time |
+| **Conflict resolution** | *Skip conflicting events / Local wins / Remote wins* | Skip conflicting events |
 
 ### Custom query syntax
 
@@ -190,9 +191,20 @@ Two-way sync pushes your scheduled blocks to Google Calendar and pulls remote ch
 
 | Strategy | Behaviour |
 |---|---|
-| **Ask each time** | Conflict is reported but skipped — resolve manually |
+| **Skip conflicting events** | Report the conflict and leave the event pending |
 | **Local wins** | Obsidian's version overwrites Google Calendar |
 | **Remote wins** | Google Calendar event overwrites local block |
+
+---
+
+## Two-way CalDAV sync with Nextcloud
+
+1. In Nextcloud Calendar, open the menu for a writable calendar and select **Copy private link**. The URL should point to a single calendar, for example `https://cloud.example.com/remote.php/dav/calendars/your-user/personal/`.
+2. In Nextcloud, create an app password under **Personal settings → Security**. [Nextcloud app password instructions](https://docs.nextcloud.com/server/stable/user_manual/en/session_management.html#managing-connected-browsers-and-devices)
+3. In Obsidian, open **Settings → Time Blocks → Two-way sync**. Enable sync, choose **CalDAV (Nextcloud)**, and enter the calendar URL and your Nextcloud username. Add or select the app password in Obsidian’s secret storage using **CalDAV app password**.
+4. Select **Check connection** to verify read access. Open the week you want and select **⇄ sync**, or run **Time blocks: Sync calendar events** from that view.
+
+Sync publishes scheduled block titles and times to the selected calendar and imports timed, non-recurring Nextcloud events as movable, resizable blocks. Deleting a linked event or block removes its counterpart on sync. If both sides change, the **Conflict resolution** setting controls what happens. Recurring events and all-day events are outside the two-way sync scope.
 
 ---
 

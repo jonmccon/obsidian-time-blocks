@@ -101,7 +101,7 @@ export class TimeBlockView extends ItemView {
 		this.renderBlocks();
 	}
 
-	/** Triggers a two-way sync with Google Calendar for the current week. */
+	/** Triggers a two-way sync with the selected calendar for the current week. */
 	async triggerSync(): Promise<void> {
 		const weekKey = formatDate(this.weekStart);
 		await this.plugin.syncWeek(weekKey);
@@ -670,10 +670,7 @@ export class TimeBlockView extends ItemView {
 		refreshBtn.addEventListener('click', () => void this.refresh());
 
 		// Two-way sync button (only shown when sync is enabled and authenticated)
-		if (
-			this.plugin.settings.enableTwoWaySync &&
-			this.plugin.settings.oauthTokens
-		) {
+		if (this.plugin.canSyncCalendar()) {
 			const syncBtn = nav.createEl('button', {
 				cls: 'tb-nav-btn tb-sync-btn',
 				text: '⇄ sync',
@@ -881,7 +878,7 @@ export class TimeBlockView extends ItemView {
 		});
 
 		// Scheduled task / manual blocks
-		for (const block of this.plugin.blocks) {
+		for (const block of this.plugin.getVisibleBlocks()) {
 			if (block.weekStart !== weekKey) continue;
 			this.renderBlock(block, workdayStart, workdayEnd);
 		}

@@ -52,20 +52,19 @@ describe('blockToISOStart', () => {
 	it('converts block start time to ISO string', () => {
 		const block = makeBlock();
 		const iso = blockToISOStart(block);
-		expect(iso).toContain('2025-06-09');
-		expect(iso).toContain('09:00:00');
+		expect(iso).toBe(new Date(2025, 5, 9, 9).toISOString());
 	});
 
 	it('handles non-zero dayIndex', () => {
 		const block = makeBlock({ dayIndex: 2 }); // Wednesday
 		const iso = blockToISOStart(block);
-		expect(iso).toContain('2025-06-11');
+		expect(iso).toBe(new Date(2025, 5, 11, 9).toISOString());
 	});
 
 	it('handles non-zero minutes', () => {
 		const block = makeBlock({ startMinute: 30 });
 		const iso = blockToISOStart(block);
-		expect(iso).toContain('09:30:00');
+		expect(iso).toBe(new Date(2025, 5, 9, 9, 30).toISOString());
 	});
 });
 
@@ -73,13 +72,13 @@ describe('blockToISOEnd', () => {
 	it('converts block end time to ISO string', () => {
 		const block = makeBlock({ startHour: 9, startMinute: 0, duration: 60 });
 		const iso = blockToISOEnd(block);
-		expect(iso).toContain('10:00:00');
+		expect(iso).toBe(new Date(2025, 5, 9, 10).toISOString());
 	});
 
 	it('handles duration crossing hour boundary', () => {
 		const block = makeBlock({ startHour: 9, startMinute: 45, duration: 30 });
 		const iso = blockToISOEnd(block);
-		expect(iso).toContain('10:15:00');
+		expect(iso).toBe(new Date(2025, 5, 9, 10, 15).toISOString());
 	});
 });
 
